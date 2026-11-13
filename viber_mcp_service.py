@@ -273,6 +273,8 @@ class ViberAutomation:
         # resolved from the live accessibility tree (see resolve_editor / resolve_send_button).
         self._editor_path = None
         self._send_btn_path = None
+        self._proxy_cache: dict[tuple[int, str, str], object] = {}
+        self._cached_app: tuple[int, str, str, float] | None = None
         self.current_phone: str | None = None
         self.contacts = self._load_contacts()
 
@@ -351,18 +353,45 @@ class ViberAutomation:
             self._a11y_bus = dbus.bus.BusConnection(a_addr)
         return self._a11y_bus
 
+    def _get_bus_object(self, bus, dest: str, path: str):
+        key = (id(bus), str(dest), str(path))
+        cached = self._proxy_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            obj = bus.get_object(dest, path, introspect=False)
+        except TypeError:
+            obj = bus.get_object(dest, path)
+        if len(self._proxy_cache) > 2048:
+            self._proxy_cache.clear()
+        self._proxy_cache[key] = obj
+        return obj
+
     def get_viber_app(self):
         bus = self.get_a11y_bus()
-        root = bus.get_object("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
+        now = time.monotonic()
+        if (
+            self._cached_app is not None
+            and self._cached_app[0] == id(bus)
+            and (now - self._cached_app[3]) < 1.5
+        ):
+            return self._cached_app[1], self._cached_app[2]
+        root = self._get_bus_object(bus, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
         apps = root.GetChildren(dbus_interface="org.a11y.atspi.Accessible")
         for dest, path in apps:
-            obj = bus.get_object(dest, path)
+            obj = self._get_bus_object(bus, dest, path)
             try:
                 name = str(obj.Get("org.a11y.atspi.Accessible", "Name", dbus_interface="org.freedesktop.DBus.Properties"))
                 if name == "ViberPC":
+                    dest_s, path_s = str(dest), str(path)
+                    if self._cached_app is not None and self._cached_app[1] != dest_s:
+                        self._proxy_cache.clear()
+                        self._editor_path = None
+                    self._cached_app = (id(bus), dest_s, path_s, now)
                     return dest, path
             except Exception:
                 continue
+        self._cached_app = None
         raise RuntimeError("Viber accessibility application not found")
 
     # --- Live AT-SPI resolution -------------------------------------------------
@@ -405,7 +434,7 @@ class ViberAutomation:
             if (d, p) in seen:
                 continue
             seen.add((d, p))
-            obj = bus.get_object(d, p)
+            obj = self._get_bus_object(bus, d, p)
             try:
                 children = obj.GetChildren(dbus_interface="org.a11y.atspi.Accessible")
             except Exception:
@@ -417,9 +446,23 @@ class ViberAutomation:
     def resolve_editor(self) -> tuple[str, tuple[int, int, int, int]]:
         """Locate the message composer: a visible, editable text node.
 
-        The composer is the widest visible editable text field in the window, which
-        distinguishes it from the (narrower, non-editable) search box.
+        Revalidates cached _editor_path first (live role, editable state, and extents)
+        before falling back to a full accessibility tree traversal.
         """
+        if self._editor_path:
+            try:
+                bus = self.get_a11y_bus()
+                dest, _ = self.get_viber_app()
+                obj = self._get_bus_object(bus, dest, self._editor_path)
+                role = str(obj.GetRoleName(dbus_interface="org.a11y.atspi.Accessible"))
+                if role == "text" and (self._obj_states(obj) & self.EDITABLE_STATE_BIT):
+                    ext = self._obj_extents(obj)
+                    if ext is not None and ext[2] >= 200:
+                        return self._editor_path, ext
+            except Exception:
+                pass
+            self._editor_path = None
+
         best_path = None
         best_ext = None
         for obj, path in self._walk_accessible():
@@ -520,7 +563,7 @@ class ViberAutomation:
         bus = self.get_a11y_bus()
         dest, _ = self.get_viber_app()
         editor_path, _ext = self.resolve_editor()
-        editor = bus.get_object(dest, editor_path)
+        editor = self._get_bus_object(bus, dest, editor_path)
         raw = str(editor.GetText(0, -1, dbus_interface="org.a11y.atspi.Text"))
         return raw.replace("\u2029", "\n")
 
@@ -528,7 +571,7 @@ class ViberAutomation:
         bus = self.get_a11y_bus()
         dest, _ = self.get_viber_app()
         editor_path, extents = self.resolve_editor()
-        editor = bus.get_object(dest, editor_path)
+        editor = self._get_bus_object(bus, dest, editor_path)
         try:
             editor.DoAction(0, dbus_interface="org.a11y.atspi.Action")
         except Exception:
@@ -536,7 +579,7 @@ class ViberAutomation:
         x, y, w, h = extents
         subprocess.run(["xdotool", "mousemove", str(x + w // 2), str(y + h // 2), "click", "1"],
                        env=self.env, check=True, timeout=3)
-        time.sleep(0.1)
+        time.sleep(0.05)
 
     def read_messages(self) -> list[str]:
         bus = self.get_a11y_bus()
@@ -551,7 +594,7 @@ class ViberAutomation:
             d, p = queue.pop(0)
             if editor_path is not None and p == editor_path:
                 continue  # skip the composer itself
-            obj = bus.get_object(d, p)
+            obj = self._get_bus_object(bus, d, p)
             try:
                 role = obj.GetRoleName(dbus_interface="org.a11y.atspi.Accessible")
                 if role in ("text", "entry", "paragraph"):
@@ -579,7 +622,94 @@ class ViberAutomation:
                 pass
         return messages
 
-    def open_chat_by_number(self, phone: str):
+    def get_header_snapshot(self) -> bytes | None:
+        try:
+            wx, wy, _, _ = self.get_window_geometry()
+            bbox = (wx + 299, wy + 40, wx + 299 + 302, wy + 40 + 43)
+            img = ImageGrab.grab(bbox=bbox, xdisplay=self.display).convert("RGB")
+            return ImageOps.grayscale(img).point(lambda x: 0 if x < 150 else 255).tobytes()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _find_result_card(crop: Image.Image) -> int | None:
+        """Locate vertical center of matched contact/conversation card in sidebar crop."""
+        w, h = crop.size
+        matches = []
+        for y in range(20, h - 20):
+            colors = [crop.getpixel((x, y))[:3] for x in (60, 100, 150, 200, 240)]
+            is_card = all(
+                c not in [(255, 255, 255), (0, 0, 0)]
+                and c[0] > 200 and c[1] > 200 and c[2] > 200
+                for c in colors
+            )
+            if is_card:
+                matches.append(y)
+        if matches:
+            return (min(matches) + max(matches)) // 2
+        return None
+
+    def navigate_via_ui_search(self, phone: str) -> bool:
+        """Primary navigation: calibrated UI search in Viber desktop."""
+        wx, wy, ww, wh = self.get_window_geometry()
+
+        # 1. Click Compose button at top-right of sidebar (wx + 274, wy + 26)
+        subprocess.run(
+            ["xdotool", "mousemove", str(wx + 274), str(wy + 26), "click", "1"],
+            env=self.env, check=True, timeout=3,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.15)
+
+        # 2. Type search query (phone number or contact name) into search field
+        subprocess.run(
+            ["xdotool", "type", "--clearmodifiers", phone],
+            env=self.env, check=True, timeout=3,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.35)
+
+        # 3. Locate result card in sidebar
+        crop_top = wy + 150
+        crop_bottom = wy + 600
+        card_y = None
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            try:
+                sidebar_crop = ImageGrab.grab(
+                    bbox=(wx, crop_top, wx + 300, crop_bottom),
+                    xdisplay=self.display,
+                ).convert("RGB")
+                rel_y = self._find_result_card(sidebar_crop)
+                if rel_y is not None:
+                    card_y = crop_top + rel_y
+                    break
+            except Exception:
+                pass
+            time.sleep(0.08)
+
+        if card_y is None:
+            # Calibrated fallback coordinate for single-result / contacts list
+            card_y = wy + 330
+
+        # 4. Click result card
+        subprocess.run(
+            ["xdotool", "mousemove", str(wx + 150), str(card_y), "click", "1"],
+            env=self.env, check=True, timeout=3,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.2)
+
+        # 5. Restore sidebar to default chats view via Escape
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "Escape"],
+            env=self.env, check=False, timeout=3,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.15)
+        return True
+
+    def _navigate_via_uri(self, phone: str):
         target_uri = f"viber://chat?number={phone}"
 
         # Delegate execution via systemd-run --user when running inside isolated PrivateTmp namespace
@@ -598,31 +728,63 @@ class ViberAutomation:
             cmd,
             env=self.env,
             check=True,
-            timeout=10,
+            timeout=5,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
-        time.sleep(1.0)
+        time.sleep(0.5)
 
-        # Ensure Viber window is active
+    def _verify_chat_switch(self, phone: str, prev_header: bytes | None, prev_phone: str | None) -> bool:
+        if phone in self.contacts and self.contacts[phone].get("ref_image"):
+            return self.verify_header_contact(phone, timeout=2.0)
+
+        # If switching from a known previous chat without reference image, verify header bytes changed
+        if prev_header is not None and prev_phone is not None and prev_phone != phone:
+            cur_header = self.get_header_snapshot()
+            if cur_header is not None:
+                return cur_header != prev_header
+        return True
+
+    def open_chat_by_number(self, phone: str):
+        # 1. Quick check: if desired chat is already active and verified, return immediately
+        if self.current_phone == phone:
+            if phone in self.contacts and self.contacts[phone].get("ref_image"):
+                if self.verify_header_contact(phone, timeout=0.5):
+                    return
+            else:
+                return
+
+        prev_header = self.get_header_snapshot()
+        prev_phone = self.current_phone
+
+        # 2. Primary path: calibrated UI search navigation
+        search_err = None
         try:
-            subprocess.run(
-                ["xdotool", "search", "--onlyvisible", "--class", "Viber", "windowactivate"],
-                env=self.env,
-                check=False,
-                timeout=3,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
+            self.navigate_via_ui_search(phone)
+            if self._verify_chat_switch(phone, prev_header, prev_phone):
+                self.current_phone = phone
+                return
+        except Exception as e:
+            search_err = e
+
+        # 3. Fallback path: URI-scheme handoff
+        try:
+            self._navigate_via_uri(phone)
+            if self._verify_chat_switch(phone, prev_header, prev_phone):
+                self.current_phone = phone
+                return
         except Exception:
             pass
 
-        # If a visual reference image exists for this contact, verify it
+        # 4. Neither path successfully established active chat for target phone
         if phone in self.contacts and self.contacts[phone].get("ref_image"):
-            if not self.verify_header_contact(phone, timeout=3.0):
-                raise RuntimeError(f"Chat header check failed: active chat does not match verified reference for {phone}")
-
-        self.current_phone = phone
+            if not self.verify_header_contact(phone, timeout=1.0):
+                raise RuntimeError(
+                    f"Chat header check failed: active chat does not match verified reference for {phone}"
+                )
+        raise RuntimeError(
+            f"chat_switch_failed: neither UI search nor URI handoff could switch to {phone} (search error: {search_err})"
+        )
 
     def check_recipient_gate(self, phone: str | None = None) -> None:
         """Fail-closed recipient verification: ensure recipient is a valid Viber subscriber.
@@ -664,7 +826,7 @@ class ViberAutomation:
         bus = self.get_a11y_bus()
         dest, _ = self.get_viber_app()
         editor_path, _ext = self.resolve_editor()
-        editor = bus.get_object(dest, editor_path)
+        editor = self._get_bus_object(bus, dest, editor_path)
         try:
             ok = editor.SetTextContents(clean_text, dbus_interface="org.a11y.atspi.EditableText")
             if not ok:
@@ -672,7 +834,7 @@ class ViberAutomation:
         except Exception as e:
             raise RuntimeError(f"AT-SPI SetTextContents failed: {e}")
 
-        time.sleep(0.1)
+        time.sleep(0.04)
 
         readback = self.get_editor_text()
         norm_rb = unicodedata.normalize("NFC", readback).replace("\ufe0f", "")
@@ -697,10 +859,13 @@ class ViberAutomation:
         except Exception as e:
             raise ViberDispatchUnconfirmedError(f"Return key dispatch error: {e}") from e
 
-        time.sleep(0.5)
-
         try:
             after = self.get_editor_text()
+            for _ in range(9):
+                if after == "":
+                    break
+                time.sleep(0.05)
+                after = self.get_editor_text()
             if after != "":
                 # Try send button fallback, resolved from the live tree.
                 bus = self.get_a11y_bus()
@@ -708,10 +873,13 @@ class ViberAutomation:
                 _editor_path, editor_ext = self.resolve_editor()
                 btn_path = self.resolve_send_button(editor_ext)
                 if btn_path:
-                    btn = bus.get_object(dest, btn_path)
+                    btn = self._get_bus_object(bus, dest, btn_path)
                     btn.DoAction(0, dbus_interface="org.a11y.atspi.Action")
-                    time.sleep(0.5)
-                    after = self.get_editor_text()
+                    for _ in range(9):
+                        time.sleep(0.05)
+                        after = self.get_editor_text()
+                        if after == "":
+                            break
 
             if after != "":
                 raise ViberDispatchUnconfirmedError("Message was not cleared from editor after send attempt")
@@ -880,11 +1048,11 @@ async def open_chat(to: str) -> dict:
                 "note": f"Chat with {contact_name} ({phone}) is open and active."
             }
     except ViberBusyError as e:
-        return {"ok": False, "error": str(e), "code": "viber_busy", "can_retry": True,
-                "idempotency_key": clean_key}
+        return {"ok": False, "error": str(e), "code": "viber_busy", "can_retry": True}
     except Exception as e:
-        return {"ok": False, "error": str(e), "code": "send_unknown_error", "can_retry": False,
-                "idempotency_key": clean_key}
+        err_str = str(e)
+        code = "chat_switch_failed" if ("chat_switch_failed" in err_str or "Chat header check failed" in err_str) else "open_chat_failed"
+        return {"ok": False, "error": err_str, "code": code, "can_retry": False}
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False})
@@ -916,11 +1084,9 @@ async def read_open_chat(to: str | None = None) -> dict:
                 "contact_name": contact_name
             }
     except ViberBusyError as e:
-        return {"ok": False, "error": str(e), "code": "viber_busy", "can_retry": True,
-                "idempotency_key": clean_key}
+        return {"ok": False, "error": str(e), "code": "viber_busy", "can_retry": True}
     except Exception as e:
-        return {"ok": False, "error": str(e), "code": "send_unknown_error", "can_retry": False,
-                "idempotency_key": clean_key}
+        return {"ok": False, "error": str(e), "code": "read_open_chat_failed", "can_retry": False}
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True})
@@ -953,11 +1119,9 @@ async def put_draft(to: str, text: str) -> dict:
                 **result
             }
     except ViberBusyError as e:
-        return {"ok": False, "error": str(e), "code": "viber_busy", "can_retry": True,
-                "idempotency_key": clean_key}
+        return {"ok": False, "error": str(e), "code": "viber_busy", "can_retry": True}
     except Exception as e:
-        return {"ok": False, "error": str(e), "code": "send_unknown_error", "can_retry": False,
-                "idempotency_key": clean_key}
+        return {"ok": False, "error": str(e), "code": "put_draft_failed", "can_retry": False}
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True})
